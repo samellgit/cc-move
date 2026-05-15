@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""cc-move - move or rename a project directory without breaking Claude Code.
+
+Claude Code keys a project's chat history, memory, and per-project config to
+the project's *absolute path*. If you just `mv` the directory:
+
+  - ~/.claude/projects/<encoded-path>/  (history + the memory/ dir) is orphaned
+  - the project's entry in ~/.claude.json is orphaned
+  - `claude --resume` refuses your existing sessions: the transcript has the
+    old working directory baked in
+    ("This conversation is from a different directory")
+
+cc-move does the move AND fixes all three, so your chats keep working.
+
+Usage:
+    cc-move <old-path> <new-path>
+    cc-move --dry-run <old-path> <new-path>
+
+Standard library only. Python 3.8+. Linux / macOS.
+"""
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+
+CLAUDE_PROJECTS = Path.home() / ".claude" / "projects"
+CLAUDE_JSON = Path.home() / ".claude.json"
+
+
+def encode(path: str) -> str:
+    """Claude Code's storage-dir key: every '/' in the abs path becomes '-'."""
+    return path.replace("/", "-")
+
+
+def step(msg):
+    print(f"\n== {msg} ==")
+
+
+def info(msg):
+    print(f"   {msg}")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="cc-move",
+        description="Move/rename a project directory without breaking Claude Code chats.",
+    )
+    ap.add_argument("old", help="current project path")
+    ap.add_argument("new", help="new project path")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="show what would happen; change nothing")
+    args = ap.parse_args()
+
+    dry = args.dry_run
+    old = Path(args.old).expanduser().resolve()
+    new_in = Path(args.new).expanduser()
+    # don't resolve() the leaf - it doesn't exist yet
+    new = new_in.parent.resolve() / new_in.name
+
+    print(f"{'[dry-run] ' if dry else ''}cc-move: {old}  ->  {new}")
+
+    # ---- validate (fail early, before anything is touched) ----
+    if old == new:
+        sys.exit("error: source and destination are the same path")
+    if not old.is_dir():
+        sys.exit(f"error: source is not a directory: {old}")
+    if new.exists():
+        sys.exit(f"error: destination already exists: {new}")
+    if not new.parent.is_dir():
+        sys.exit(f"error: destination's parent does not exist: {new.parent}")
+
+    old_s, new_s = str(old), str(new)
+    old_store = CLAUDE_PROJECTS / encode(old_s)
+    new_store = CLAUDE_PROJECTS / encode(new_s)
+    if old_store.is_dir() and new_store.exists():
+        sys.exit(f"error: target Claude storage dir already exists: {new_store}\n"
+                 f"       resolve this manually before running cc-move")
+
+    # ---- 1. move the project directory ----
+    step("1. move the project directory")
+    info(f"{old}  ->  {new}")
+    if not dry:
+        shutil.move(old_s, new_s)
+
+    # ---- 2. git worktree repair (best-effort) ----
+    repo = old if dry else new
+    if (repo / ".git").exists():
+        step("2. git worktree repair")
+        if dry:
+            info(f"(would run: git -C {new} worktree repair)")
+        else:
+            try:
+                subprocess.run(["git", "-C", new_s, "worktree", "repair"],
+                               check=True, capture_output=True, text=True)
+                info("worktree linkage repaired")
+            except (subprocess.CalledProcessError, FileNotFoundError) as e:
+                info(f"warning: worktree repair skipped/failed ({e})")
+                info(f"         run `git -C {new_s} worktree repair` manually if needed")
+
+    # ---- 3. rename the Claude Code storage dir (history + memory) ----
+    step("3. Claude Code history + memory")
+    if not old_store.is_dir():
+        info(f"no storage dir for this path ({old_store.name})")
+        info("nothing to move - no Claude Code history for this project")
+    else:
+        info(f"{old_store.name}")
+        info(f"  ->  {new_store.name}")
+        if not dry:
+            shutil.move(str(old_store), str(new_store))
+
+    # ---- 4. rewrite the baked-in cwd inside transcripts ----
+    step("4. rewrite cwd inside transcripts")
+    target_store = new_store if (not dry and new_store.is_dir()) else old_store
+    if not target_store.is_dir():
+        info("no transcripts to rewrite")
+    else:
+        jsonls = sorted(target_store.glob("*.jsonl"))
+        # boundary-aware: only rewrite the old path when followed by " or /
+        # so that e.g. /x/proj does not clobber /x/proj-other
+        subs = [(f'"{old_s}"', f'"{new_s}"'), (f'"{old_s}/', f'"{new_s}/')]
+        changed = 0
+        for jf in jsonls:
+            text = jf.read_text()
+            updated = text
+            for a, b in subs:
+                updated = updated.replace(a, b)
+            if updated != text:
+                changed += 1
+                if not dry:
+                    jf.write_text(updated)
+        verb = "would rewrite" if dry else "rewrote"
+        info(f"{len(jsonls)} transcript file(s); {verb} cwd in {changed}")
+
+    # ---- 5. rekey ~/.claude.json ----
+    step("5. ~/.claude.json project entry")
+    if not CLAUDE_JSON.is_file():
+        info("~/.claude.json not found - skipping")
+    else:
+        data = json.loads(CLAUDE_JSON.read_text())
+        projects = data.get("projects")
+        if not isinstance(projects, dict):
+            info("no 'projects' object - skipping")
+        elif old_s not in projects:
+            info(f"no project entry for {old_s} - skipping")
+        elif new_s in projects:
+            info(f"warning: an entry for {new_s} already exists - NOT rekeying")
+        else:
+            info(f"rekey: {old_s}")
+            info(f"    -> {new_s}")
+            if not dry:
+                stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+                bak = Path(str(CLAUDE_JSON) + f".cc-move-bak-{stamp}")
+                shutil.copy2(CLAUDE_JSON, bak)
+                projects[new_s] = projects.pop(old_s)
+                tmp = Path(str(CLAUDE_JSON) + ".cc-move-tmp")
+                tmp.write_text(json.dumps(data, indent=2))
+                json.loads(tmp.read_text())  # validate before replacing
+                shutil.move(str(tmp), str(CLAUDE_JSON))
+                info(f"backup: {bak}")
+
+    # ---- done ----
+    print()
+    if dry:
+        print("dry-run complete - nothing was changed.")
+    else:
+        print("done. Claude Code history, memory, and config now point at the new path.")
+        print("resume your sessions with:")
+        print(f"   cd {new}")
+        print("   claude --resume")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
